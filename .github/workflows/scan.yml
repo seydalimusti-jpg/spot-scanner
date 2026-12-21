@@ -1,3 +1,4 @@
+
 name: Binance TR Spot Scanner
 
 on:
@@ -11,130 +12,252 @@ permissions:
 jobs:
   scan:
     runs-on: ubuntu-latest
+
     steps:
-      - name: Scan Binance TR spot pairs and send Telegram alerts
+      - name: Scan Binance TR spot pairs
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+
         run: |
           python - <<'PY'
-          import json, os, time, urllib.parse, urllib.request, statistics
+          import json
+          import os
+          import time
+          import urllib.parse
+          import urllib.request
+          import statistics
 
           BASE = "https://www.binance.tr"
           DATA = "https://api.binance.me"
+
           TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
           CHAT = os.environ.get("TELEGRAM_CHAT_ID", "")
 
           def get(url):
-              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 SpotScanner/1.0"})
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  return json.loads(r.read().decode("utf-8"))
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0 SpotScanner"}
+              )
+              with urllib.request.urlopen(req, timeout=25) as response:
+                  return json.loads(response.read().decode("utf-8"))
 
           def ema(values, period):
-              k = 2 / (period + 1)
-              out = values[0]
-              for v in values[1:]:
-                  out = v * k + out * (1-k)
-              return out
+              multiplier = 2 / (period + 1)
+              result = values[0]
+
+              for value in values[1:]:
+                  result = (
+                      value * multiplier
+                      + result * (1 - multiplier)
+                  )
+
+              return result
 
           def rsi(values, period=14):
-              changes = [values[i] - values[i-1] for i in range(1, len(values))]
-              gains = [max(x, 0) for x in changes[-period:]]
-              losses = [max(-x, 0) for x in changes[-period:]]
+              changes = [
+                  values[i] - values[i - 1]
+                  for i in range(1, len(values))
+              ]
+
+              recent = changes[-period:]
+
+              gains = [max(x, 0) for x in recent]
+              losses = [max(-x, 0) for x in recent]
+
               avg_gain = sum(gains) / period
               avg_loss = sum(losses) / period
+
               if avg_loss == 0:
                   return 100.0
-              return 100 - (100 / (1 + avg_gain / avg_loss))
+
+              relative_strength = avg_gain / avg_loss
+
+              return 100 - (100 / (1 + relative_strength))
 
           def candles(symbol, interval):
-              # Binance TR MAIN symbols use underscore in the symbol list;
-              # the market-data endpoint expects the underscore removed.
               api_symbol = symbol.replace("_", "")
-              url = DATA + "/api/v3/klines?" + urllib.parse.urlencode({
-                  "symbol": api_symbol, "interval": interval, "limit": 80
+
+              params = urllib.parse.urlencode({
+                  "symbol": api_symbol,
+                  "interval": interval,
+                  "limit": 100
               })
+
+              url = DATA + "/api/v1/klines?" + params
+
               payload = get(url)
+
               if isinstance(payload, dict):
                   if payload.get("code", 0) not in (0, "0"):
                       raise RuntimeError(str(payload))
+
                   payload = payload.get("data", [])
+
+              if not isinstance(payload, list):
+                  raise RuntimeError("Invalid candle response")
+
               return payload
 
-          def send(text):
+          def send_message(message):
               if not TOKEN or not CHAT:
-                  print("Telegram secrets are not configured yet. Scan output:")
-                  print(text)
+                  print("Telegram ayarlanmamis.")
+                  print(message)
                   return
-              body = urllib.parse.urlencode({"chat_id": CHAT, "text": text}).encode()
-              req = urllib.request.Request(
-                  f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                  data=body, headers={"Content-Type": "application/x-www-form-urlencoded"}
+
+              data = urllib.parse.urlencode({
+                  "chat_id": CHAT,
+                  "text": message
+              }).encode("utf-8")
+
+              request = urllib.request.Request(
+                  "https://api.telegram.org/bot"
+                  + TOKEN
+                  + "/sendMessage",
+                  data=data
               )
-              with urllib.request.urlopen(req, timeout=20) as r:
-                  print("Telegram:", r.status)
+
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  print("Telegram message sent:", response.status)
+
+          print("Binance TR Spot Scanner basladi.")
 
           info = get(BASE + "/open/v1/common/symbols")
-          symbols = info.get("data", {}).get("list", [])
-          pairs = [
-              x for x in symbols
-              if x.get("type") == 1 and x.get("quoteAsset") == "TRY"
-              and x.get("spotTradingEnable") == 1
-          ]
-          # Keep the first 35 TRY pairs to stay comfortably within public API limits.
-          pairs = sorted(pairs, key=lambda x: x.get("symbol", ""))[:35]
-          print("TRY pairs scanned:", len(pairs))
 
-          found = []
+          if info.get("code") != 0:
+              raise RuntimeError("Binance symbol list error: " + str(info))
+
+          symbols = info.get("data", {}).get("list", [])
+
+          pairs = [
+              item for item in symbols
+              if item.get("type") == 1
+              and item.get("quoteAsset") == "TRY"
+              and item.get("spotTradingEnable") == 1
+          ]
+
+          pairs.sort(key=lambda item: item.get("symbol", ""))
+
+          print("Bulunan TRY paritesi:", len(pairs))
+
+          signals = []
+          errors = 0
+
           for item in pairs:
               symbol = item["symbol"]
+
               try:
-                  h1 = candles(symbol, "1h")
-                  m15 = candles(symbol, "15m")
-                  if len(h1) < 55 or len(m15) < 55:
+                  hourly = candles(symbol, "1h")
+                  fifteen = candles(symbol, "15m")
+
+                  if len(hourly) < 60 or len(fifteen) < 60:
                       continue
 
-                  # Ignore the currently-forming candle; use the last closed candle.
-                  hclose = [float(x[4]) for x in h1[:-1]]
-                  closes = [float(x[4]) for x in m15[:-1]]
-                  opens = [float(x[1]) for x in m15[:-1]]
-                  lows = [float(x[3]) for x in m15[:-1]]
-                  volumes = [float(x[5]) for x in m15[:-1]]
+                  # Acik olan son mum hesaba katilmaz.
+                  hourly = hourly[:-1]
+                  fifteen = fifteen[:-1]
 
-                  trend_up = ema(hclose[-50:], 20) > ema(hclose[-50:], 50)
-                  e20 = ema(closes[-50:], 20)
-                  last = closes[-1]
-                  previous = closes[-2]
-                  momentum = rsi(closes, 14)
-                  avg_vol = statistics.mean(volumes[-21:-1])
-                  volume_ok = volumes[-1] > avg_vol
-                  near_ema = 0 <= (last - e20) / e20 <= 0.008
-                  bullish = last > opens[-1] and last > previous
-                  if not (trend_up and near_ema and bullish and volume_ok and 50 <= momentum <= 68):
+                  hclose = [float(x[4]) for x in hourly]
+                  close = [float(x[4]) for x in fifteen]
+                  opens = [float(x[1]) for x in fifteen]
+                  lows = [float(x[3]) for x in fifteen]
+                  volumes = [float(x[5]) for x in fifteen]
+
+                  # 1 saatlik ana trend
+                  ema20_hour = ema(hclose, 20)
+                  ema50_hour = ema(hclose, 50)
+
+                  trend_up = ema20_hour > ema50_hour
+
+                  # 15 dakikalik giris
+                  ema20 = ema(close, 20)
+                  last = close[-1]
+                  previous = close[-2]
+
+                  momentum = rsi(close, 14)
+
+                  average_volume = statistics.mean(volumes[-21:-1])
+                  current_volume = volumes[-1]
+
+                  if average_volume <= 0:
                       continue
 
+                  volume_ratio = current_volume / average_volume
+
+                  volume_ok = volume_ratio >= 1.2
+
+                  # Fiyat EMA20'ye yakin olmali
+                  distance = (last - ema20) / ema20
+                  near_ema = 0 <= distance <= 0.008
+
+                  # Yukselis onay mumu
+                  bullish = (
+                      last > opens[-1]
+                      and last > previous
+                  )
+
+                  rsi_ok = 50 <= momentum <= 68
+
+                  if not (
+                      trend_up
+                      and near_ema
+                      and bullish
+                      and volume_ok
+                      and rsi_ok
+                  ):
+                      continue
+
+                  # Ornek stop ve 2R hedef
                   recent_low = min(lows[-6:])
                   stop = recent_low
-                  risk = (last - stop) / last
-                  if stop <= 0 or risk < 0.003 or risk > 0.02:
-                      continue
-                  target = last + 2 * (last - stop)
-                  found.append(
-                      f"🟢 {symbol.replace('_','/')}\n"
-                      f"Son kapanış: {last:.8g} TRY\n"
-                      f"RSI(14): {momentum:.1f} | Hacim: {volumes[-1]/avg_vol:.2f}x ortalama\n"
-                      f"Örnek stop: {stop:.8g} | 2R hedef: {target:.8g}\n"
-                      f"Koşullar: 1s trend yukarı, 15dk EMA20 geri çekilme + yükseliş mumu."
-                  )
-                  time.sleep(0.15)
-              except Exception as e:
-                  print("Skipped", symbol, str(e)[:180])
-                  time.sleep(0.25)
 
-          if found:
-              message = "BINANCE TR SPOT SCANNER\nAlım adayı koşulları oluştu (otomatik emir DEĞİL):\n\n" + "\n\n".join(found[:10])
+                  risk = (last - stop) / last
+
+                  if risk < 0.003 or risk > 0.02:
+                      continue
+
+                  target = last + 2 * (last - stop)
+
+                  signal = (
+                      "🟢 " + symbol.replace("_", "/") + "\n"
+                      + "Son kapanis: " + str(round(last, 8)) + " TL\n"
+                      + "RSI: " + str(round(momentum, 1)) + "\n"
+                      + "Hacim: " + str(round(volume_ratio, 2)) + "x\n"
+                      + "Ornek stop: " + str(round(stop, 8)) + "\n"
+                      + "2R hedef: " + str(round(target, 8)) + "\n"
+                      + "Risk mesafesi: " + str(round(risk * 100, 2)) + "%\n"
+                      + "1 saatlik trend yukari."
+                  )
+
+                  signals.append(signal)
+
+                  print("SIGNAL:", symbol)
+
+              except Exception as error:
+                  errors += 1
+                  print("Atlandi:", symbol, str(error)[:150])
+
+              time.sleep(0.2)
+
+          print("Tarama tamamlandi.")
+          print("Sinyal:", len(signals))
+          print("Hata:", errors)
+
+          if signals:
+              message = (
+                  "BINANCE TR SPOT SCANNER\n\n"
+                  "ALIM ADAYLARI\n"
+                  "Bunlar otomatik emir degildir.\n\n"
+                  + "\n\n".join(signals[:10])
+              )
           else:
-              message = "BINANCE TR SPOT SCANNER\nBu taramada kurallara uyan TRY paritesi bulunamadı. İşlem açmamak da bir karardır."
-          send(message)
-          print(message)
+              message = (
+                  "BINANCE TR SPOT SCANNER\n\n"
+                  "Bu taramada strateji kosullarini "
+                  "karsilayan coin bulunamadi.\n"
+                  "Islem acmamak da bir karardir."
+              )
+
+          send_message(message)
+
           PY
